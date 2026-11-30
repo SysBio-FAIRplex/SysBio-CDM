@@ -25,7 +25,7 @@ import sys
 from datetime import date, datetime
 from decimal import Decimal
 from pathlib import Path
-from typing import Any, Dict, Iterable, List, Tuple
+from typing import Any, Dict, Iterable, List, NamedTuple, Sequence, Tuple
 
 import psycopg
 from psycopg.rows import dict_row
@@ -146,9 +146,18 @@ def column_specs(
                 spec["maximumSize"] = min(1000, max(50, _round_up(longest)))
         if kind.endswith("_LIST"):
             longest_list = max((len(v) for v in values if isinstance(v, list)), default=1)
-            spec["maximumListLength"] = max(10, _round_up(longest_list))
+            if longest_list > MAX_LIST_LENGTH:
+                raise ValueError(
+                    f"{col.name}: a row holds {longest_list} values; Synapse list "
+                    f"columns hold at most {MAX_LIST_LENGTH}"
+                )
+            spec["maximumListLength"] = min(MAX_LIST_LENGTH, max(10, _round_up(longest_list)))
         specs.append(spec)
     return specs
+
+
+# Synapse's ceiling for ColumnModel.maximumListLength.
+MAX_LIST_LENGTH = 100
 
 
 def _round_up(n: int) -> int:
@@ -186,6 +195,109 @@ def write_csv(path: Path, columns: List[str], rows: List[Dict[str, Any]]) -> Non
         writer.writerow(columns)
         for row in rows:
             writer.writerow([csv_cell(row.get(c)) for c in columns])
+
+
+# --- linkage columns -----------------------------------------------------------
+#
+# Copied across tables so the connector answers every cross-table filter on a
+# single table instead of with Synapse cohorts, which hold at most 10,000 values
+# (see the connector's plan.py). These are filter columns only: the data_model
+# of each route still comes from the node's own SQL.
+
+
+class Column(NamedTuple):
+    """The two cursor-description fields column_specs reads."""
+
+    name: str
+    type_code: int
+
+
+# A person's filter columns, onto each of their relationship rows.
+PATH_PERSON_COLUMNS = (
+    "sex_keys",
+    "race_keys",
+    "ethnicity_keys",
+    "study_group_keys",
+    "diagnosis_pairs",
+    "age_min",
+    "age_max",
+    "visit_count",
+    "follow_up_days",
+    "case_control",
+    "sex_buckets",
+)
+# A file's assay lists, onto each of its relationship rows.
+PATH_FILE_COLUMNS = (
+    "assay_source_values",
+    "assay_types",
+    "platforms",
+    "suspension_types",
+    "analyte_types",
+    "analysis_pipelines",
+)
+# Onto each file, over the people on its specimen paths: the union of each
+# list, and a bound of each threshold column (any linked person can meet it).
+LINKED_PREFIX = "linked_"
+LINKED_LISTS = (
+    "sex_keys",
+    "race_keys",
+    "ethnicity_keys",
+    "study_group_keys",
+    "diagnosis_pairs",
+    "diagnosis_concept_ids",
+    "diagnosis_qualifier_concept_ids",
+)
+LINKED_BOUNDS = {"age_min": min, "age_max": max, "visit_count": max, "follow_up_days": max}
+
+
+def with_path_columns(
+    paths: List[Dict[str, Any]],
+    persons: Dict[int, Dict[str, Any]],
+    files: Dict[int, Dict[str, Any]],
+) -> List[Dict[str, Any]]:
+    """Relationship rows plus their person's and file's filter columns."""
+    rows = []
+    for path in paths:
+        person = persons[path["person_id"]]
+        file_row = files[path["file_id"]]
+        rows.append(
+            {
+                **path,
+                **{c: person[c] for c in PATH_PERSON_COLUMNS},
+                **{c: file_row[c] for c in PATH_FILE_COLUMNS},
+            }
+        )
+    return rows
+
+
+def with_linked_columns(
+    file_rows: List[Dict[str, Any]],
+    paths: List[Dict[str, Any]],
+    persons: Dict[int, Dict[str, Any]],
+) -> List[Dict[str, Any]]:
+    """File rows plus the filter values of the people on their specimen paths."""
+    linked: Dict[int, set] = {}
+    for path in paths:
+        if path["specimen_id"] is not None:
+            linked.setdefault(path["file_id"], set()).add(path["person_id"])
+    rows = []
+    for file_row in file_rows:
+        people = [persons[p] for p in sorted(linked.get(file_row["file_id"], ()))]
+        extra: Dict[str, Any] = {}
+        for column in LINKED_LISTS:
+            values = sorted({v for person in people for v in person[column] or ()})
+            extra[LINKED_PREFIX + column] = values or None
+        for column, bound in LINKED_BOUNDS.items():
+            values = [person[column] for person in people if person[column] is not None]
+            extra[LINKED_PREFIX + column] = bound(values) if values else None
+        rows.append({**file_row, **extra})
+    return rows
+
+
+def renamed(desc: Iterable[Any], names: Sequence[str], prefix: str = "") -> List[Column]:
+    """Descriptions for copied columns: the source column's type, a new name."""
+    by_name = {col.name: col for col in desc}
+    return [Column(prefix + name, by_name[name].type_code) for name in names]
 
 
 # --- extraction --------------------------------------------------------------
@@ -261,33 +373,46 @@ CDE_VALUES_SPECS = [
 
 
 def expected_aggregates(cur: psycopg.Cursor) -> Dict[str, Any]:
-    """Unfiltered numbers the connector must reproduce (pre-rebrand counts)."""
+    """Numbers the connector must reproduce (pre-rebrand counts).
+
+    Unfiltered totals, plus one clinical criterion (age_at_baseline >= 70) at
+    participant and file grain, which exercises the connector's id-set path.
+    """
     default_roles = "('harmonized_output', 'assay_matrix')"
-    linked = f"""SELECT COUNT(DISTINCT s.person_id) AS n FROM files f
+    paths = f"""FROM files f
       JOIN ({node_sql.FILE_ASSAYS_SQL}) fa ON fa.file_id = f.file_id
       JOIN assay_to_specimen ats ON ats.assay_id = fa.assay_id
       JOIN specimen s ON s.specimen_id = ats.specimen_id
       WHERE f.file_role IN {default_roles}"""
-    files = f"""SELECT COUNT(*) AS n, COALESCE(SUM(file_size_bytes), 0) AS bytes
-      FROM files WHERE file_role IN {default_roles}"""
-    cur.execute("SELECT COUNT(*) AS n FROM person")
-    persons = cur.fetchone()["n"]
-    cur.execute(linked)
-    contributors = cur.fetchone()["n"]
-    cur.execute(files)
-    file_row = cur.fetchone()
-    return {
-        "clinical_participant_count": persons,
-        "default_roles_participant_count": contributors,
-        "default_roles_file_count": file_row["n"],
-        "default_roles_file_size_bytes": int(file_row["bytes"]),
+    older = """SELECT person_id FROM observation
+      WHERE observation_source_value = 'age_at_baseline' AND value_as_number >= 70"""
+    queries = {
+        "clinical_participant_count": "SELECT COUNT(*) AS n FROM person",
+        "default_roles_participant_count": f"SELECT COUNT(DISTINCT s.person_id) AS n {paths}",
+        "age_70_participant_count": f"SELECT COUNT(DISTINCT person_id) AS n FROM ({older}) o",
+        "age_70_linked_participant_count": (
+            f"SELECT COUNT(DISTINCT s.person_id) AS n {paths} AND s.person_id IN ({older})"
+        ),
+        "age_70_file_count": (
+            f"SELECT COUNT(DISTINCT f.file_id) AS n {paths} AND s.person_id IN ({older})"
+        ),
     }
+    expected: Dict[str, Any] = {}
+    for name, sql in queries.items():
+        cur.execute(sql)
+        expected[name] = cur.fetchone()["n"]
+    cur.execute(
+        f"""SELECT COUNT(*) AS n, COALESCE(SUM(file_size_bytes), 0) AS bytes
+      FROM files WHERE file_role IN {default_roles}"""
+    )
+    file_row = cur.fetchone()
+    expected["default_roles_file_count"] = file_row["n"]
+    expected["default_roles_file_size_bytes"] = int(file_row["bytes"])
+    return expected
 
 
-# Each table: (sql, Synapse type overrides). Participants merge a second query.
+# dw_participants, dw_files and dw_relationships are assembled in extract().
 TABLES = {
-    "dw_files": (node_sql.FILES_SQL, {}),
-    "dw_relationships": (node_sql.RELATIONSHIPS_SQL, {}),
     "dw_datasets": (node_sql.DATASETS_SQL, {}),
     "dw_clinical": (node_sql.CLINICAL_SQL, {}),
     "dw_concepts": (node_sql.CONCEPTS_SQL, {}),
@@ -328,6 +453,34 @@ def extract(pg_url: str, out: Path) -> None:
             merged.sort(key=lambda r: r["person_id"])
             all_desc = list(desc) + [c for c in extra_desc if c.name != "person_id"]
             _emit(out, manifest, "dw_participants", all_desc, merged, {})
+            persons = {row["person_id"]: row for row in merged}
+
+            # Files and paths, each with the other side's filter columns.
+            file_rows, file_desc = run(cur, node_sql.FILES_SQL)
+            path_rows, path_desc = run(cur, node_sql.RELATIONSHIPS_SQL)
+            descriptions["dw_files"] = file_desc
+            descriptions["dw_relationships"] = path_desc
+            files = {row["file_id"]: row for row in file_rows}
+            _emit(
+                out,
+                manifest,
+                "dw_relationships",
+                list(path_desc)
+                + renamed(all_desc, PATH_PERSON_COLUMNS)
+                + renamed(file_desc, PATH_FILE_COLUMNS),
+                with_path_columns(path_rows, persons, files),
+                {},
+            )
+            _emit(
+                out,
+                manifest,
+                "dw_files",
+                list(file_desc)
+                + renamed(all_desc, LINKED_LISTS, LINKED_PREFIX)
+                + renamed(all_desc, list(LINKED_BOUNDS), LINKED_PREFIX),
+                with_linked_columns(file_rows, path_rows, persons),
+                {},
+            )
 
             for name, (sql, overrides) in TABLES.items():
                 rows, desc = run(cur, sql)

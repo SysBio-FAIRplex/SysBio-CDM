@@ -318,6 +318,16 @@ JOIN specimen linked_specimen
   FROM observation membership
   WHERE membership.observation_concept_id = 4303445
     AND membership.obs_event_field_concept_id = 2000000001
+    AND NOT EXISTS (
+      SELECT 1
+      FROM ({FILE_ASSAYS_SQL}) fa_existing
+      JOIN assay_to_specimen ats_existing
+  ON ats_existing.assay_id = fa_existing.assay_id
+JOIN specimen existing_specimen
+  ON existing_specimen.specimen_id = ats_existing.specimen_id
+      WHERE fa_existing.file_id = membership.observation_event_id
+        AND existing_specimen.person_id = membership.person_id
+    )
 ) evidence ON evidence.file_id = f.file_id
 LEFT JOIN assay a ON a.assay_id = evidence.assay_id
 LEFT JOIN specimen s ON s.specimen_id = evidence.specimen_id
