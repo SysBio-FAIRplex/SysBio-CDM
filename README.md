@@ -1,3 +1,4 @@
+[![DOI](https://zenodo.org/badge/github/1266821953.svg)](https://doi.org/10.5281/zenodo.24756674)
 # SysBio CDM
 
 *** SysBio CDM Preprint is available here: https://doi.org/10.64898/2026.08.31.26361831 ***
