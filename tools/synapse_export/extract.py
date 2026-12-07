@@ -25,7 +25,7 @@ import sys
 from datetime import date, datetime
 from decimal import Decimal
 from pathlib import Path
-from typing import Any, Dict, Iterable, List, NamedTuple, Sequence, Tuple
+from typing import Any, Dict, Iterable, List, NamedTuple, Optional, Sequence, Tuple
 
 import psycopg
 from psycopg.rows import dict_row
@@ -174,7 +174,7 @@ def csv_cell(value: Any) -> str:
     if isinstance(value, bool):
         return "true" if value else "false"
     if isinstance(value, list):
-        return json.dumps([_jsonable(v) for v in value if v is not None])
+        return json.dumps([_jsonable(v) for v in value if v is not None], ensure_ascii=False)
     if isinstance(value, (date, datetime)):
         return value.isoformat()[:10]
     return str(value)
@@ -188,13 +188,21 @@ def _jsonable(value: Any) -> Any:
     return value
 
 
+def synapse_csv_cell(value: Any) -> str:
+    r"""A CSV cell escaped for Synapse's import, which treats a backslash as an
+    escape character (synapseclient's CsvFileTable default) and drops it: a
+    JSON list cell holding `\u2014` or `\"` would load as `u2014` or `"`. Every
+    backslash is doubled so the cell loads exactly as written."""
+    return csv_cell(value).replace("\\", "\\\\")
+
+
 def write_csv(path: Path, columns: List[str], rows: List[Dict[str, Any]]) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
-    with path.open("w", newline="") as handle:
+    with path.open("w", newline="", encoding="utf-8") as handle:
         writer = csv.writer(handle)
         writer.writerow(columns)
         for row in rows:
-            writer.writerow([csv_cell(row.get(c)) for c in columns])
+            writer.writerow([synapse_csv_cell(row.get(c)) for c in columns])
 
 
 # --- linkage columns -----------------------------------------------------------
@@ -235,19 +243,6 @@ PATH_FILE_COLUMNS = (
     "analyte_types",
     "analysis_pipelines",
 )
-# Onto each file, over the people on its specimen paths: the union of each
-# list, and a bound of each threshold column (any linked person can meet it).
-LINKED_PREFIX = "linked_"
-LINKED_LISTS = (
-    "sex_keys",
-    "race_keys",
-    "ethnicity_keys",
-    "study_group_keys",
-    "diagnosis_pairs",
-    "diagnosis_concept_ids",
-    "diagnosis_qualifier_concept_ids",
-)
-LINKED_BOUNDS = {"age_min": min, "age_max": max, "visit_count": max, "follow_up_days": max}
 
 
 def with_path_columns(
@@ -267,30 +262,6 @@ def with_path_columns(
                 **{c: file_row[c] for c in PATH_FILE_COLUMNS},
             }
         )
-    return rows
-
-
-def with_linked_columns(
-    file_rows: List[Dict[str, Any]],
-    paths: List[Dict[str, Any]],
-    persons: Dict[int, Dict[str, Any]],
-) -> List[Dict[str, Any]]:
-    """File rows plus the filter values of the people on their specimen paths."""
-    linked: Dict[int, set] = {}
-    for path in paths:
-        if path["specimen_id"] is not None:
-            linked.setdefault(path["file_id"], set()).add(path["person_id"])
-    rows = []
-    for file_row in file_rows:
-        people = [persons[p] for p in sorted(linked.get(file_row["file_id"], ()))]
-        extra: Dict[str, Any] = {}
-        for column in LINKED_LISTS:
-            values = sorted({v for person in people for v in person[column] or ()})
-            extra[LINKED_PREFIX + column] = values or None
-        for column, bound in LINKED_BOUNDS.items():
-            values = [person[column] for person in people if person[column] is not None]
-            extra[LINKED_PREFIX + column] = bound(values) if values else None
-        rows.append({**file_row, **extra})
     return rows
 
 
@@ -411,6 +382,85 @@ def expected_aggregates(cur: psycopg.Cursor) -> Dict[str, Any]:
     return expected
 
 
+DEFAULT_FILE_ROLES = ("harmonized_output", "assay_matrix")
+
+
+def one_path_file_search(
+    file_rows: List[Dict[str, Any]],
+    path_rows: List[Dict[str, Any]],
+    persons: Dict[int, Dict[str, Any]],
+) -> Optional[Dict[str, Any]]:
+    """A file search whose person filters must hold on ONE linked path.
+
+    age_max is the youngest linked person's age; the diagnosis is one that
+    person lacks but someone else linked to the same file has. Per-file lists
+    of every linked person's values would match that file; the node's
+    participantFileCondition matches only files where one specimen path's
+    person meets both. The count is computed per path from the node's rows.
+    None when the data holds no such combination.
+    """
+    roles = {f["file_id"]: f["file_role"] for f in file_rows}
+    linked = [
+        p
+        for p in path_rows
+        if p["specimen_id"] is not None and roles.get(p["file_id"]) in DEFAULT_FILE_ROLES
+    ]
+    aged = sorted(
+        {p["person_id"] for p in linked if persons[p["person_id"]]["age_min"] is not None},
+        key=lambda pid: (persons[pid]["age_min"], pid),
+    )
+    if not aged:
+        return None
+    youngest = persons[aged[0]]
+    lacks = set(youngest["diagnosis_concept_ids"] or ())
+    their_files = {p["file_id"] for p in linked if p["person_id"] == youngest["person_id"]}
+    others = sorted(
+        {
+            concept
+            for p in linked
+            if p["file_id"] in their_files
+            for concept in persons[p["person_id"]]["diagnosis_concept_ids"] or ()
+            if concept not in lacks
+        }
+    )
+    if not others:
+        return None
+    cutoff, concept = float(youngest["age_min"]), others[0]
+
+    def has_concept(path: Dict[str, Any]) -> bool:
+        return concept in (persons[path["person_id"]]["diagnosis_concept_ids"] or ())
+
+    matching = {
+        p["file_id"]
+        for p in linked
+        if persons[p["person_id"]]["age_min"] is not None
+        and persons[p["person_id"]]["age_min"] <= cutoff
+        and has_concept(p)
+    }
+    # Files a union of every linked person's values would match: the youngest
+    # meets the age bound and someone linked to the same file has the concept.
+    lists_match = {p["file_id"] for p in linked if p["file_id"] in their_files and has_concept(p)}
+    return {
+        "filters": {"age_max": cutoff, "diagnosis_concept_ids": [concept]},
+        "file_count": len(matching),
+        "per_file_lists_would_match": len(lists_match),
+    }
+
+
+def text_fields(rows: List[Dict[str, Any]], key: str) -> Dict[str, Dict[str, Any]]:
+    """Each row's text and text-list values, to check they load unaltered."""
+
+    def text(value: Any) -> bool:
+        return isinstance(value, str) or (
+            isinstance(value, list) and all(isinstance(v, str) for v in value)
+        )
+
+    return {
+        row[key]: {name: value for name, value in row.items() if text(value)}
+        for row in rows
+    }
+
+
 # dw_participants, dw_files and dw_relationships are assembled in extract().
 TABLES = {
     "dw_datasets": (node_sql.DATASETS_SQL, {}),
@@ -475,17 +525,18 @@ def extract(pg_url: str, out: Path) -> None:
                 out,
                 manifest,
                 "dw_files",
-                list(file_desc)
-                + renamed(all_desc, LINKED_LISTS, LINKED_PREFIX)
-                + renamed(all_desc, list(LINKED_BOUNDS), LINKED_PREFIX),
-                with_linked_columns(file_rows, path_rows, persons),
+                list(file_desc),
+                file_rows,
                 {},
             )
 
+            dataset_rows: List[Dict[str, Any]] = []
             for name, (sql, overrides) in TABLES.items():
                 rows, desc = run(cur, sql)
                 descriptions[name] = desc
                 _emit(out, manifest, name, desc, rows, overrides)
+                if name == "dw_datasets":
+                    dataset_rows = rows
 
             cde_rows, _ = cde_values_rows(cur)
             columns = [spec["name"] for spec in CDE_VALUES_SPECS]
@@ -493,6 +544,12 @@ def extract(pg_url: str, out: Path) -> None:
             manifest["dw_cde_values"] = {"columns": CDE_VALUES_SPECS, "rows": len(cde_rows)}
 
             expected = expected_aggregates(cur)
+            expected["one_path_file_search"] = one_path_file_search(
+                file_rows, path_rows, persons
+            )
+            expected["dataset_text"] = text_fields(
+                rebrand_rows(dataset_rows), "dataset_id"
+            )
         conn.rollback()
 
     for route, table in DATA_MODEL_ROUTES.items():
