@@ -39,6 +39,22 @@ SYNAPSE_PERSONAL_ACCESS_TOKEN=... .venv/bin/python load.py           # dry run
 SYNAPSE_PERSONAL_ACCESS_TOKEN=... .venv/bin/python load.py --apply   # writes
 ```
 
+### Table sets built elsewhere
+
+A table set loaded by other tooling under its own prefix (for example
+`ad_ra_sle_`) may lack the metadata tables the proxy serves facets and CDEs
+from. `derive_metadata.py` reads that set's `participants`, `files`,
+`clinical` and `concepts` tables from Synapse (read-only) and writes
+`{prefix}facets`, `{prefix}cde_catalog` and `{prefix}cde_values` for
+`load.py`. It follows the node's SQL, except that person facets come from the
+participants filter columns, so every value is one the connector can filter on.
+File facets count only default-role files, as the node does.
+
+```bash
+SYNAPSE_PERSONAL_ACCESS_TOKEN=... .venv/bin/python derive_metadata.py --prefix ad_ra_sle_ --out out/ad_ra_sle
+SYNAPSE_PERSONAL_ACCESS_TOKEN=... .venv/bin/python load.py --out out/ad_ra_sle --prefix ad_ra_sle_ --apply
+```
+
 ## Tables
 
 | Table | Grain | Serves |

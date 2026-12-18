@@ -288,6 +288,14 @@ def cde_values_rows(cur: psycopg.Cursor) -> Tuple[List[Dict[str, Any]], Any]:
     """One row per CDE: the node's value profile with options as JSON."""
     totals, _ = run(cur, node_sql.CDE_TOTALS_SQL)
     options, _ = run(cur, node_sql.CDE_OPTIONS_SQL)
+    return cde_value_profiles(totals, options), None
+
+
+def cde_value_profiles(
+    totals: List[Dict[str, Any]], options: List[Dict[str, Any]]
+) -> List[Dict[str, Any]]:
+    """dw_cde_values rows from per-CDE totals and per-option counts, shaped as
+    CDE_TOTALS_SQL and CDE_OPTIONS_SQL return them."""
     by_cde: Dict[Tuple[str, str], List[Dict[str, Any]]] = {}
     for option in options:
         by_cde.setdefault((option["domain"], option["source_value"]), []).append(option)
@@ -323,7 +331,7 @@ def cde_values_rows(cur: psycopg.Cursor) -> Tuple[List[Dict[str, Any]], Any]:
                 ),
             }
         )
-    return out, None
+    return out
 
 
 def _as_float(value: Any) -> float | None:

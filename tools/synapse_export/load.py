@@ -7,13 +7,15 @@ Dry run by default: logs in, inspects the target folder and prints exactly what
 the Synapse UI's Tables tab lists them), uploads each CSV, and snapshots every
 table. A table left in the legacy `dw_amp_abc` folder by an earlier load is
 re-created in the root and its folder copy then moved to the Synapse trash. It only ever touches
-entities named with the `dw_` prefix. An existing table is left alone
+entities named with the `dw_` prefix (or --prefix). An existing table is left alone
 unless --replace is also given, in which case it is moved to the trash and
 recreated (Synapse trash is restorable for 30 days).
 
 Usage:
   SYNAPSE_PERSONAL_ACCESS_TOKEN=... .venv/bin/python load.py [--out out]
   SYNAPSE_PERSONAL_ACCESS_TOKEN=... .venv/bin/python load.py --apply [--replace]
+  SYNAPSE_PERSONAL_ACCESS_TOKEN=... .venv/bin/python load.py --out out/ad_ra_sle \
+      --prefix ad_ra_sle_ [--apply]   # tables from derive_metadata.py
 """
 
 from __future__ import annotations
@@ -61,11 +63,11 @@ def find_child(syn: synapseclient.Synapse, name: str, parent: str) -> str | None
     return syn.findEntityId(name, parent=parent)
 
 
-def load(out: Path, apply: bool, replace: bool) -> None:
+def load(out: Path, apply: bool, replace: bool, prefix: str = PREFIX) -> None:
     manifest: Dict[str, Any] = json.loads((out / "manifest.json").read_text())
-    bad = [name for name in manifest if not name.startswith(PREFIX)]
+    bad = [name for name in manifest if not name.startswith(prefix)]
     if bad:
-        sys.exit(f"Refusing to load tables without the {PREFIX!r} prefix: {bad}")
+        sys.exit(f"Refusing to load tables without the {prefix!r} prefix: {bad}")
     reserved = [
         f"{table}.{column['name']}"
         for table, entry in manifest.items()
@@ -102,7 +104,7 @@ def load(out: Path, apply: bool, replace: bool) -> None:
         else:
             action = "create"
         plan.append((name, entry, existing, in_folder, action))
-        print(f"  {name:<18} {entry['rows']:>7} rows {len(entry['columns']):>3} cols  {action}")
+        print(f"  {name:<24} {entry['rows']:>7} rows {len(entry['columns']):>3} cols  {action}")
 
     if not apply:
         print("\nDry run only. Re-run with --apply to write to Synapse.")
@@ -120,14 +122,12 @@ def load(out: Path, apply: bool, replace: bool) -> None:
                 name=name,
                 columns=[Column(**spec) for spec in entry["columns"]],
                 parent=SYNAPSE_PROJECT_ID,
-                description=TABLE_DESCRIPTION,
+                description=entry.get("description", TABLE_DESCRIPTION),
             )
         )
         csv_path = out / "tables" / f"{name}.csv"
         syn.store(Table(schema, str(csv_path)))
-        version = syn.create_snapshot_version(
-            schema.id, comment=f"{TARGET_PROGRAM} POC load"
-        )
+        version = syn.create_snapshot_version(schema.id, comment=f"{TARGET_PROGRAM} POC load")
         # Build the query index now: the first query on a freshly loaded table
         # can take longer than the proxy's node timeout.
         syn.tableQuery(f"SELECT COUNT(*) FROM {schema.id}", resultsAs="rowset")
@@ -147,8 +147,11 @@ def main() -> int:
     parser.add_argument("--out", default="out", type=Path)
     parser.add_argument("--apply", action="store_true", help="write to Synapse")
     parser.add_argument("--replace", action="store_true", help="recreate existing tables")
+    parser.add_argument(
+        "--prefix", default=PREFIX, help=f"required table name prefix (default {PREFIX})"
+    )
     args = parser.parse_args()
-    load(args.out, args.apply, args.replace)
+    load(args.out, args.apply, args.replace, args.prefix)
     return 0
 
 
